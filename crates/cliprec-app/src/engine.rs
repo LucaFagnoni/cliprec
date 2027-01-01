@@ -935,7 +935,7 @@ fn persist() -> &'static Mutex<Option<Persist>> {
 /// Stati d'attesa che meritano un avviso. No per l'apertura in corso e per un'app registrata che
 /// l'utente ha chiuso: è normale, lo stato resta visibile nella tray.
 fn warns_about(message: &str) -> bool {
-    message != cliprec_audio::OPENING && !message.ends_with(cliprec_audio::NOT_RUNNING)
+    message != cliprec_audio::OPENING && message != cliprec_capture::DESKTOP_HIDDEN && !message.ends_with(cliprec_audio::NOT_RUNNING)
 }
 
 /// Eventi di Windows per le app aperte e chiuse, se chiesti in config: senza permessi di

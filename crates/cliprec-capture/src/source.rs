@@ -16,7 +16,7 @@ use crate::dda::DdaCapture;
 use crate::health::Health;
 use crate::pacer::{FrameSlots, Pacer, PacerOptions, Stats};
 use crate::targets::{
-    adapter_luid_for_monitor, covers_monitor, d3d_fullscreen, exe_matches, find_window_by_exe, find_window_by_title, fullscreen_foreground,
+    adapter_luid_for_monitor, covers_monitor, d3d_fullscreen, desktop_shown, exe_matches, find_window_by_exe, find_window_by_title, fullscreen_foreground,
     is_foreground, is_minimized, is_window, monitor_pixels, monitors, primary_monitor, window_exe, window_monitor,
     window_title,
 };
@@ -330,6 +330,10 @@ pub const FIRST_FRAME_WAIT: Duration = Duration::from_millis(500);
 pub const ADAPTER_CHANGED: &str =
     "il bersaglio è su un monitor collegato a un'altra GPU: riapri la sorgente per catturare senza copie tra adattatori";
 
+/// Stato `Waiting` mentre Windows mostra la schermata di benvenuto o di blocco: la cattura si apre
+/// appena torna il desktop.
+pub const DESKTOP_HIDDEN: &str = "in attesa del desktop di Windows";
+
 /// Fullscreen esclusivo: WGC (di una finestra o di un monitor) dà frame neri o fermi, Desktop
 /// Duplication del monitor no (come «Cattura schermo» di OBS, senza iniettare nulla nel gioco).
 /// `exclusive`: Windows dice che c'è un'app Direct3D a schermo intero esclusivo, oppure WGC dà frame
@@ -427,11 +431,15 @@ impl Watch {
             .current
             .as_ref()
             .is_some_and(|(r, c)| c.is_closed() || matches!(r, Resolved::Window(h) if !is_window(*h)));
-        if gone || self.current.as_ref().map(|(r, _)| *r) != want {
+        // Una sessione WGC aperta mentre Windows mostra ancora la schermata di benvenuto (o quella di
+        // blocco) può restare nera anche dopo: si apre, o si cambia, solo con il desktop a schermo.
+        let changed = gone || self.current.as_ref().map(|(r, _)| *r) != want;
+        let hidden = changed && want.is_some() && !desktop_shown();
+        if gone || (changed && !hidden) {
             self.current = None;
             self.exclusive_dda = false;
             self.health.reset(now);
-            if let Some(r) = want {
+            if let Some(r) = want.filter(|_| !hidden) {
                 let cap = self.open(r)?;
                 let desc = format!("{} · {}", r.describe(), cap.backend());
                 tracing::info!(source = %desc, "cattura avviata");
@@ -467,6 +475,7 @@ impl Watch {
         }
         let mut monitor_bad = false;
         let state = match &self.current {
+            None if hidden => SourceState::Waiting(DESKTOP_HIDDEN.into()),
             None => SourceState::Waiting(format!("in attesa di {}", self.target.label())),
             Some((Resolved::Window(h), _)) if is_minimized(*h) => {
                 self.health.reset(now);
@@ -525,7 +534,7 @@ impl Watch {
         let exclusive = looks_exclusive(on_monitor, frames_bad, signal, self.health.failing(now, EXCLUSIVE_AFTER));
         let Some(to_dda) = exclusive_switch(switched, exclusive, fullscreen) else { return false };
         // Un monitor già su DDA (preferito o ripiego) vede anche lo schermo intero esclusivo.
-        if (to_dda && on_dda) || now < self.switch_retry {
+        if (to_dda && on_dda) || now < self.switch_retry || !desktop_shown() {
             return false;
         }
         let opened = if to_dda {
@@ -595,6 +604,37 @@ mod tests {
         for &(pts, index, ..) in frames {
             assert_eq!(pts, grid_pts(start, index, fps), "pts fuori griglia al frame {index}");
         }
+    }
+
+    /// Come all'accesso a Windows: avviata da un desktop non mostrato la sorgente aspetta senza aprire
+    /// la cattura, e la apre da sola quando il desktop c'è (il thread di sorveglianza sta su quello vero).
+    #[test]
+    fn capture_waits_for_the_desktop() {
+        use windows::Win32::Foundation::GENERIC_ALL;
+        use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW, DESKTOP_CONTROL_FLAGS, SetThreadDesktop};
+        let _capture = shared_capture();
+        assert!(desktop_shown(), "il test va lanciato con il desktop a schermo");
+        let mut src = CaptureSource::new(crate::device_for_monitor(0).unwrap(), Target::Monitor(0), false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let name = windows::core::w!("cliprec-test-desktop");
+                // SAFETY: nome statico; thread nuovo e senza finestre, che finisce qui.
+                let desk = unsafe { CreateDesktopW(name, None, None, DESKTOP_CONTROL_FLAGS(0), GENERIC_ALL.0, None) }.unwrap();
+                // SAFETY: desktop appena creato, chiuso alla fine del processo di test.
+                unsafe { SetThreadDesktop(desk) }.unwrap();
+                assert!(!desktop_shown());
+                src.start(60, Box::new(|_| {})).unwrap();
+                assert_eq!(src.stats().state, SourceState::Waiting(DESKTOP_HIDDEN.into()));
+                // SAFETY: il thread lo usa ancora, quindi può rifiutare: lo libera l'uscita del processo.
+                let _ = unsafe { CloseDesktop(desk) };
+            });
+        });
+        let end = Instant::now() + Duration::from_secs(5);
+        while src.stats().state != SourceState::Running && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(src.stats().state, SourceState::Running);
+        assert!(src.describe().contains("WGC"), "{}", src.describe());
     }
 
     /// WGC sul monitor principale a 60 e 144 fps per 2 s. Una finestrella animata garantisce che il

@@ -3,14 +3,15 @@
 
 use cliprec_core::gpu::luid_to_i64;
 use cliprec_core::{GpuDevice, SourceError};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplayMonitors, EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR,
     MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint, MonitorFromWindow,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows::Win32::System::StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO};
+use windows::Win32::System::Threading::{GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, MONITORINFOF_PRIMARY,
@@ -257,6 +258,18 @@ pub(crate) fn d3d_fullscreen() -> bool {
     use windows::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
     // SAFETY: nessun argomento.
     matches!(unsafe { SHQueryUserNotificationState() }, Ok(QUNS_RUNNING_D3D_FULL_SCREEN))
+}
+
+/// Il desktop di ClipRec è quello mostrato. Falso durante la schermata di benvenuto dell'accesso, con
+/// il PC bloccato e sotto il desktop protetto di UAC. Se Windows non risponde, vero.
+pub(crate) fn desktop_shown() -> bool {
+    let mut shown = BOOL(1);
+    // SAFETY: l'handle del desktop del thread corrente non va chiuso; UOI_IO scrive un BOOL in `shown`.
+    let asked = unsafe {
+        GetThreadDesktop(GetCurrentThreadId())
+            .and_then(|d| GetUserObjectInformationW(HANDLE(d.0), UOI_IO, Some((&raw mut shown).cast()), size_of::<BOOL>() as u32, None))
+    };
+    asked.is_err() || shown.as_bool()
 }
 
 /// La finestra copre tutto il suo monitor (schermo intero, esclusivo o senza bordi).

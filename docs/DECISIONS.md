@@ -372,3 +372,12 @@ Le voci [DEFAULT] e [PROPOSTA] di SPEC.md valgono come decise; qui ci sono quell
     ricrea (una conferma UAC); se l'avvio come amministratore è spento e l'attività c'è, la toglie. Il
     segnaposto sparisce. L'attività resta invisibile in Gestione attività → App di avvio, che mostra
     solo il valore `Run` e la cartella Esecuzione automatica.
+59. **La cattura si apre solo con il desktop a schermo** (1 gennaio 2027, Luca: clip nere dopo il
+    riavvio del PC finché non reimpostava il monitor). L'attività di avvio come amministratore parte
+    subito dopo l'accesso, a volte prima che Windows passi dalla schermata di benvenuto al desktop.
+    Nel registro di Winlogon (evento di notifica 14) i due avvii neri hanno la cattura aperta 110 e 53
+    ms prima della fine dell'accesso; i due sicuramente buoni 0,9 e 1,4 s dopo. Causa probabile, da
+    confermare dal vivo: una sessione WGC aperta in quel momento resta nera senza errori. Ora `desktop_shown` (`UOI_IO` del desktop del thread) fa
+    aspettare apertura e cambio della cattura, anche a PC bloccato; la sorveglianza la apre entro 250
+    ms. Scartato il riavvio quando i pacchetti video sono neri: curava il sintomo. Test:
+    `capture_waits_for_the_desktop`.
