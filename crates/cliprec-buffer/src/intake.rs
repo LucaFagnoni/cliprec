@@ -20,8 +20,9 @@ use crate::audio::{Keep, Track};
 const QUEUE_SECS: usize = 2;
 /// Pezzi (`push`) in coda al massimo: 2 s a pezzi da 1 ms.
 const QUEUE_CHUNKS: usize = 2048;
-/// Attesa massima del compressore tra un risveglio e l'altro.
-const IDLE: Duration = Duration::from_millis(50);
+/// Pausa del compressore tra un giro e l'altro: un blocco FLAC dura 85 ms e la coda ne tiene 2000,
+/// quindi non serve svegliarlo a ogni pezzo, solo con la coda mezza piena. Gli snapshot svuotano la coda da soli.
+const IDLE: Duration = Duration::from_millis(200);
 /// Al più un avviso del compressore in ritardo ogni 10 s: con il PC bloccato per un attimo ogni
 /// pezzo di ogni traccia lo ripeterebbe (centinaia di righe in un decimo di secondo).
 const LAG_WARN_HNS: i64 = 10 * cliprec_core::HNS_PER_SEC;
@@ -154,6 +155,12 @@ impl Intake {
                     if q.samples.push_entire_slice(samples).is_ok() {
                         let _ = q.chunks.push((start, frames));
                     }
+                    // Arretrato (PC bloccato per un attimo): il compressore riparte prima della sua pausa.
+                    if q.samples.slots() < QUEUE_SECS * SAMPLE_RATE as usize * CHANNELS / 2
+                        && let Some(t) = self.compressor.get()
+                    {
+                        t.unpark();
+                    }
                     break;
                 }
             }
@@ -163,9 +170,6 @@ impl Intake {
             } else {
                 tracing::error!("coda audio piena: {frames} campioni persi");
             }
-        }
-        if let Some(t) = self.compressor.get() {
-            t.unpark();
         }
     }
 

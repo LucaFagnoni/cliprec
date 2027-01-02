@@ -193,7 +193,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl ReplayBuffer {
     pub fn new(config: BufferConfig) -> Self {
-        let flac: Option<Verified<Encoder>> = Encoder::default().into_verified().ok();
+        // Solo predittori fissi: senza LPC la compressione costa 4,5 volte meno CPU e i blocchi
+        // crescono del 5% (misurato su audio di gioco, voce e microfono, DECISIONS 61).
+        let mut flac = Encoder::default();
+        flac.subframe_coding.use_lpc = false;
+        let flac: Option<Verified<Encoder>> = flac.into_verified().ok();
         if flac.is_none() {
             tracing::error!("configurazione FLAC non valida: audio disattivato");
         }

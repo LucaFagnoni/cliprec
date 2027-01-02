@@ -391,3 +391,13 @@ Le voci [DEFAULT] e [PROPOSTA] di SPEC.md valgono come decise; qui ci sono quell
     `SILENT_BREAKAWAY_OK` lascia fuori i processi figli. Scartati: ricontrollare e ripristinare la
     classe ogni 500 ms (una gara con l'altro programma) e MMCSS su conversione ed encoder (misurato,
     non basta: restano indietro i thread del driver). Test: `nobody_can_lower_the_process_priority`.
+61. **CPU dimezzata: predittori FLAC fissi e ricerca delle app solo quando cambiano i processi.** Misure in
+    cicli per thread, 0.1.19 e versione nuova avviate insieme con la stessa configurazione (HEVC 1080p60,
+    tre tracce, Discord chiuso): 235 → 130 Mcicli/s a riposo, 226 → 114 con CPU e GPU al massimo, stessi
+    frame nelle clip. Due terzi del costo erano audio:
+    - FLAC senza LPC: 75 → 17 Mcicli/s su 2 minuti veri di gioco, voce e microfono; 180 s di tre tracce
+      passano da 54,8 a 57,8 MB, sempre senza perdita. Il compressore gira ogni 200 ms invece che a ogni
+      pezzo; con la coda mezza piena lo sveglia il thread di cattura.
+    - `watch_pid` faceva una ricerca Toolhelp completa (8 Mcicli) ogni mezzo secondo per sorgente. Ora
+      confronta l'elenco di `EnumProcesses` (0,04 Mcicli) e cerca solo se è cambiato: stessi tempi di aggancio.
+    Il resto è quasi tutto driver NVIDIA.

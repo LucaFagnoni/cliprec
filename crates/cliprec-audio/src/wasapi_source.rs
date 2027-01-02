@@ -19,6 +19,7 @@ use windows::Win32::Media::Audio::{AUDCLNT_E_DEVICE_IN_USE, AUDCLNT_E_DEVICE_INV
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
+use windows::Win32::System::ProcessStatus::EnumProcesses;
 use windows::Win32::System::Threading::{AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW};
 use windows::core::w;
 
@@ -123,7 +124,7 @@ pub struct WasapiSource {
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<SourceState>>,
     thread: Option<JoinHandle<()>>,
-    /// Thread normale (non MMCSS) che cerca il PID dell'app ogni 3 s.
+    /// Thread normale (non MMCSS) che segue il PID dell'app ([`watch_pid`]).
     watcher: Option<JoinHandle<()>>,
     /// Modalità dell'ultima apertura riuscita: tipo nei 32 bit alti, PID nei bassi.
     mode: Arc<AtomicU64>,
@@ -149,10 +150,12 @@ impl WasapiSource {
 }
 
 /// Ricerca periodica del processo radice dell'app, fuori dal thread audio: Toolhelp alloca e
-/// scorre tutti i processi. Ogni mezzo secondo, o subito dopo un evento di Windows se
-/// [`crate::procwatch::listen`] è attivo. Pubblica il PID (0 = assente) e chiede la riapertura se cambia.
+/// scorre tutti i processi (8 Mcicli a ricerca). Ogni mezzo secondo, o subito dopo un evento di Windows se
+/// [`crate::procwatch::listen`] è attivo, si confronta l'elenco dei PID, che costa quasi niente; Toolhelp
+/// solo se è cambiato. Pubblica il PID (0 = assente) e chiede la riapertura se cambia.
 fn watch_pid(exe: String, pid: Arc<AtomicU32>, flags: Arc<DeviceFlags>, stop: Arc<AtomicBool>) {
     let mut seen = crate::procwatch::generation();
+    let (mut before, mut now_running) = (Vec::new(), Vec::new());
     while !stop.load(Ordering::Acquire) {
         let until = Instant::now() + crate::procwatch::POLL;
         while Instant::now() < until {
@@ -166,10 +169,34 @@ fn watch_pid(exe: String, pid: Arc<AtomicU32>, flags: Arc<DeviceFlags>, stop: Ar
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        // ponytail: un PID riusato dall'app entro mezzo secondo si vede solo al cambio successivo.
+        list_pids(&mut now_running);
+        if !now_running.is_empty() && now_running == before {
+            continue;
+        }
+        std::mem::swap(&mut before, &mut now_running);
         let found = find_root_pid(&exe).unwrap_or(0);
         if pid.swap(found, Ordering::AcqRel) != found {
             flags.signal(true);
         }
+    }
+}
+
+/// PID di tutti i processi in `out`, riusato tra una chiamata e l'altra; vuoto se la lettura fallisce.
+fn list_pids(out: &mut Vec<u32>) {
+    out.resize(out.capacity().max(1024), 0);
+    loop {
+        let size = (out.len() * size_of::<u32>()) as u32;
+        let mut used = 0u32;
+        // SAFETY: `out` è lungo `size` byte e `used` è un'uscita valida.
+        if unsafe { EnumProcesses(out.as_mut_ptr(), size, &mut used) }.is_err() {
+            return out.clear();
+        }
+        if used < size {
+            return out.truncate(used as usize / size_of::<u32>());
+        }
+        // Elenco pieno: può essere troncato.
+        out.resize(out.len() * 2, 0);
     }
 }
 
@@ -202,7 +229,7 @@ impl AudioSource for WasapiSource {
         let flags = Arc::new(DeviceFlags::default());
         let pid = Arc::new(AtomicU32::new(0));
         if let AudioSourceKind::App { exe } | AudioSourceKind::Except { exe } = &self.kind {
-            // Prima ricerca qui, sul thread chiamante; poi un thread normale ogni 3 s.
+            // Prima ricerca qui, sul thread chiamante; poi la segue un thread normale.
             pid.store(find_root_pid(exe).unwrap_or(0), Ordering::Release);
             let (exe, pid, flags, stop) = (exe.clone(), pid.clone(), flags.clone(), self.stop.clone());
             self.watcher = Some(
@@ -841,7 +868,8 @@ mod tests {
         assert!(resumed, "la cattura deve aver ripreso");
     }
 
-    /// Un'app aperta mentre il buffer registra si aggancia entro un secondo (prima: fino a 3 s).
+    /// Un'app aperta mentre il buffer registra si aggancia entro un secondo (prima: fino a 3 s), e la
+    /// sua chiusura si vede altrettanto presto.
     #[test]
     fn app_started_later_is_found_within_a_second() {
         let (pid, flags, stop) = (Arc::new(AtomicU32::new(0)), Arc::new(DeviceFlags::default()), Arc::new(AtomicBool::new(false)));
@@ -862,8 +890,14 @@ mod tests {
         let reopen = flags.reopen.load(Ordering::Acquire);
         let _ = child.kill();
         let _ = child.wait();
+        let t0 = Instant::now();
+        while pid.load(Ordering::Acquire) == child.id() && t0.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gone = t0.elapsed();
         stop.store(true, Ordering::Release);
         let _ = watcher.join();
+        assert!(gone < Duration::from_secs(1), "chiusura vista dopo {gone:?}");
         assert!(found < Duration::from_secs(1), "app trovata dopo {found:?}");
         assert!(reopen, "la sorgente deve riaprirsi sul nuovo processo");
     }
