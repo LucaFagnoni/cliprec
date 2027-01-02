@@ -258,11 +258,7 @@ impl Session {
         if let Err(e) = cliprec_encode::set_gpu_priority(&device, high) {
             tracing::warn!("priorità GPU: {e}");
         }
-        // Mentre un gioco carica, CPU satura: con la classe normale pacer e compressore FLAC restano
-        // indietro e i tick si perdono. «Sopra il normale» come l'opzione di OBS, mai «alta».
-        use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS, SetPriorityClass};
-        // SAFETY: pseudo-handle del processo corrente, sempre valida.
-        if let Err(e) = unsafe { SetPriorityClass(GetCurrentProcess(), if high { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS }) } {
+        if let Err(e) = pin_process_priority(high) {
             tracing::warn!("priorità del processo: {e}");
         }
         self.probe_codecs(&device);
@@ -865,6 +861,45 @@ fn open_encoder(
     drop(alive);
     tracing::info!(encoder = %e.params().encoder_name, "encoder video pronto");
     Ok(e)
+}
+
+/// Fissa la classe di priorità del processo con un Job object: da lì la decide il kernel, e chi prova a
+/// cambiarla (la modalità efficienza di Gestione attività e simili, classe Idle) non ottiene nulla.
+/// Con la classe Idle e la CPU occupata dal gioco i thread del driver NVIDIA dentro ClipRec restano
+/// fermi fino a secondi e l'encoder perde quasi tutti i frame. «Sopra il normale» come l'opzione di
+/// OBS, mai «alta»: nei caricamenti, con la classe normale, pacer e compressore FLAC restano indietro.
+fn pin_process_priority(high: bool) -> windows::core::Result<()> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    use windows::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, NORMAL_PRIORITY_CLASS};
+    /// Handle del job (`isize` perché `HANDLE` non è Send), aperta finché vive il processo.
+    static JOB: Mutex<Option<isize>> = Mutex::new(None);
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.PriorityClass = if high { ABOVE_NORMAL_PRIORITY_CLASS.0 } else { NORMAL_PRIORITY_CLASS.0 };
+    // I processi avviati da ClipRec (impostazioni, aggiornamento, cartelle aperte) restano fuori dal job.
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PRIORITY_CLASS | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
+    let set = |job: HANDLE| {
+        // SAFETY: handle di un job nostro; `limits` è una locale della dimensione dichiarata.
+        unsafe {
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32)
+        }
+    };
+    let mut job = JOB.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(h) = *job {
+        return set(HANDLE(h as *mut _));
+    }
+    // SAFETY: nessun attributo né nome; `Owned` chiude la handle se un passo dopo fallisce.
+    let new = unsafe { windows::core::Owned::new(CreateJobObjectW(None, None)?) };
+    set(*new)?;
+    // SAFETY: handle del job valida e pseudo-handle del processo corrente.
+    unsafe { AssignProcessToJobObject(*new, GetCurrentProcess())? };
+    *job = Some(new.0 as isize);
+    std::mem::forget(new);
+    Ok(())
 }
 
 fn lower_thread_priority() {
@@ -1805,6 +1840,20 @@ mod tests {
         drop(session);
         PANIC_IN_OPEN.store(false, Ordering::SeqCst);
         assert!(opened, "dopo il panic l'apertura dell'encoder va ritentata");
+    }
+
+    /// La modalità efficienza (classe Idle) non rallenta ClipRec; la scelta «normale» vale ancora.
+    #[test]
+    fn nobody_can_lower_the_process_priority() {
+        use windows::Win32::System::Threading::*;
+        // SAFETY: pseudo-handle del processo corrente, sempre valida.
+        let class = || unsafe { GetPriorityClass(GetCurrentProcess()) };
+        pin_process_priority(true).unwrap();
+        // SAFETY: come sopra. Windows accetta la chiamata ma il job la annulla.
+        let _ = unsafe { SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) };
+        assert_eq!(class(), ABOVE_NORMAL_PRIORITY_CLASS.0);
+        pin_process_priority(false).unwrap();
+        assert_eq!(class(), NORMAL_PRIORITY_CLASS.0);
     }
 
     /// m1: lo snapshot si prende prima di toccare il disco; una cartella non creabile dà `ClipFailed`

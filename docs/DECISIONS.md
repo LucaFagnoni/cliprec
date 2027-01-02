@@ -381,3 +381,13 @@ Le voci [DEFAULT] e [PROPOSTA] di SPEC.md valgono come decise; qui ci sono quell
     aspettare apertura e cambio della cattura, anche a PC bloccato; la sorveglianza la apre entro 250
     ms. Scartato il riavvio quando i pacchetti video sono neri: curava il sintomo. Test:
     `capture_waits_for_the_desktop`.
+60. **Priorità del processo fissata con un Job object** (2 gennaio 2027, Luca: clip a 8 fps in gioco).
+    La modalità gioco di WinRust mette in modalità efficienza (classe Idle + EcoQoS) i programmi in
+    background che usano più di mezzo core: ClipRec codifica proprio mentre si gioca. Il log diceva
+    «GPU satura», ma era la CPU: con la classe Idle e i core occupati l'encoder non avanzava.
+    Misurato con 28 thread occupati e `gpu_hog`: con Idle 1-12 fps e pause fino a 2,4 s, con il solo
+    EcoQoS 0 frame saltati, con Idle chiesto dentro il job 0 saltati. Ora `pin_process_priority` mette
+    ClipRec in un job con `JOB_OBJECT_LIMIT_PRIORITY_CLASS`: il kernel ignora chi cambia la classe.
+    `SILENT_BREAKAWAY_OK` lascia fuori i processi figli. Scartati: ricontrollare e ripristinare la
+    classe ogni 500 ms (una gara con l'altro programma) e MMCSS su conversione ed encoder (misurato,
+    non basta: restano indietro i thread del driver). Test: `nobody_can_lower_the_process_priority`.
